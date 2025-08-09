@@ -100,8 +100,8 @@ func (c *Collector) Collect(ch chan<- prom.Metric) {
 			c.collectHistogram(ch, metricName, metric.Snapshot())
 		case *metrics.Meter:
 			c.collectMeter(ch, metricName, metric.Snapshot())
-		case *metrics.Timer:
-			c.collectTimer(ch, metricName, metric.Snapshot())
+		//case *metrics.Timer:
+		//	c.collectTimer(ch, metricName, metric.Snapshot())
 		case *metrics.ResettingTimer:
 			c.collectResettingTimer(ch, metricName, metric.Snapshot())
 		default:
