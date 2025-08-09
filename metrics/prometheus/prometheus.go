@@ -14,39 +14,50 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package prometheus exposes go-metrics into a Prometheus format.
+// Package prometheus exposes go-metrics into a Prometheus format using client_golang.
 package prometheus
 
 import (
-	"fmt"
 	"net/http"
-	"sort"
+	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Handler returns an HTTP handler which dump metrics in Prometheus format.
+var (
+	// DefaultRegistry is the default registry used for metrics collection
+	DefaultRegistry = prometheus.NewRegistry()
+
+	// DefaultRegisterer is the default registerer that registers metrics with DefaultRegistry
+	DefaultRegisterer = prometheus.WrapRegistererWith(prometheus.Labels{}, DefaultRegistry)
+
+	// DefaultGatherer is the default gatherer that gathers metrics from DefaultRegistry
+	DefaultGatherer = DefaultRegistry
+
+	// ensure each metric is registered only once
+	registeredMetrics = make(map[string]bool)
+	registrationMutex sync.Mutex
+)
+
+// Handler returns an HTTP handler which exposes metrics in Prometheus format.
 func Handler(reg metrics.Registry) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Gather and pre-sort the metrics to avoid random listings
-		var names []string
-		reg.Each(func(name string, i interface{}) {
-			names = append(names, name)
-		})
-		sort.Strings(names)
-
-		// Aggregate all the metrics into a Prometheus collector
-		c := newCollector()
-
-		for _, name := range names {
-			i := reg.Get(name)
-			if err := c.Add(name, i); err != nil {
-				log.Warn("Unknown Prometheus metric type", "type", fmt.Sprintf("%T", i))
-			}
+	// Use the prometheus registry and handler
+	collector := NewCollector(reg)
+	err := DefaultRegisterer.Register(collector)
+	if err != nil {
+		// If already registered, this is fine
+		if _, ok := err.(prometheus.AlreadyRegisteredError); !ok {
+			log.Warn("Failed to register metrics collector", "err", err)
 		}
-		w.Header().Add("Content-Type", "text/plain")
-		w.Header().Add("Content-Length", fmt.Sprint(c.buff.Len()))
-		w.Write(c.buff.Bytes())
+	}
+
+	// Return the prometheus HTTP handler
+	return promhttp.HandlerFor(DefaultGatherer, promhttp.HandlerOpts{
+		EnableOpenMetrics: true,
+		Timeout:           30 * time.Second,
 	})
 }

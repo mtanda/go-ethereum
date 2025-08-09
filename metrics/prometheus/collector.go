@@ -17,221 +17,332 @@
 package prometheus
 
 import (
-	"bytes"
 	"fmt"
-	"sort"
-	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
+	prom "github.com/prometheus/client_golang/prometheus"
 )
 
-var (
-	typeGaugeTpl           = "# TYPE %s gauge\n"
-	typeCounterTpl         = "# TYPE %s counter\n"
-	typeSummaryTpl         = "# TYPE %s summary\n"
-	typeHistogramTpl       = "# TYPE %s histogram\n"
-	keyValueTpl            = "%s %v\n\n"
-	keyQuantileTagValueTpl = "%s {quantile=\"%s\"} %v\n"
-	keyBucketTagValueTpl   = "%s {le=\"%s\"} %v\n"
-)
-
-// collector is a collection of byte buffers that aggregate Prometheus reports
-// for different metric types.
-type collector struct {
-	buff *bytes.Buffer
+// Collector implements prometheus.Collector interface and collects ethereum metrics.
+type Collector struct {
+	registry      metrics.Registry
+	namespace     string
+	subsystem     string
+	promRegistry  *prom.Registry
+	mutex         sync.Mutex
+	gauges        map[string]prom.Gauge
+	gaugeVecs     map[string]*prom.GaugeVec
+	counters      map[string]prom.Counter
+	histograms    map[string]prom.Histogram
+	histogramVecs map[string]*prom.HistogramVec
+	summaries     map[string]prom.Summary
+	summaryVecs   map[string]*prom.SummaryVec
 }
 
-// newCollector creates a new Prometheus metric aggregator.
-func newCollector() *collector {
-	return &collector{
-		buff: &bytes.Buffer{},
+// NewCollector creates a new instance of the Collector with the given metrics registry.
+func NewCollector(registry metrics.Registry) *Collector {
+	return &Collector{
+		registry:      registry,
+		namespace:     "ethereum",
+		promRegistry:  prom.NewRegistry(),
+		gauges:        make(map[string]prom.Gauge),
+		gaugeVecs:     make(map[string]*prom.GaugeVec),
+		counters:      make(map[string]prom.Counter),
+		histograms:    make(map[string]prom.Histogram),
+		histogramVecs: make(map[string]*prom.HistogramVec),
+		summaries:     make(map[string]prom.Summary),
+		summaryVecs:   make(map[string]*prom.SummaryVec),
 	}
 }
 
-// Add adds the metric i to the collector. This method returns an error if the
-// metric type is not supported/known.
-func (c *collector) Add(name string, i any) error {
-	switch m := i.(type) {
-	case *metrics.Counter:
-		c.addCounter(name, m.Snapshot())
-	case *metrics.CounterFloat64:
-		c.addCounterFloat64(name, m.Snapshot())
-	case *metrics.Gauge:
-		c.addGauge(name, m.Snapshot())
-	case *metrics.GaugeFloat64:
-		c.addGaugeFloat64(name, m.Snapshot())
-	case *metrics.GaugeInfo:
-		c.addGaugeInfo(name, m.Snapshot())
-	case metrics.Histogram:
-		c.addHistogram(name, m.Snapshot())
-	case *metrics.Meter:
-		c.addMeter(name, m.Snapshot())
-	case *metrics.Timer:
-		c.addTimer(name, m.Snapshot())
-	case *metrics.ResettingTimer:
-		c.addResettingTimer(name, m.Snapshot())
-	default:
-		return fmt.Errorf("unknown prometheus metric type %T", i)
+// SetNamespace sets the namespace for metrics.
+func (c *Collector) SetNamespace(namespace string) {
+	c.namespace = namespace
+}
+
+// SetSubsystem sets the subsystem for metrics.
+func (c *Collector) SetSubsystem(subsystem string) {
+	c.subsystem = subsystem
+}
+
+// Describe implements prometheus.Collector interface.
+func (c *Collector) Describe(ch chan<- *prom.Desc) {
+	// We don't pre-describe metrics since they are created dynamically
+}
+
+// Collect implements prometheus.Collector interface.
+func (c *Collector) Collect(ch chan<- prom.Metric) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	// Clear previous metrics to avoid stale values
+	c.clearMetrics()
+
+	// Process all metrics from the registry
+	c.registry.Each(func(name string, i interface{}) {
+		metricName := c.normalizeMetricName(name)
+
+		switch metric := i.(type) {
+		case *metrics.Counter:
+			c.collectCounter(ch, metricName, metric.Snapshot())
+		case *metrics.CounterFloat64:
+			c.collectCounterFloat64(ch, metricName, metric.Snapshot())
+		case *metrics.Gauge:
+			c.collectGauge(ch, metricName, metric.Snapshot())
+		case *metrics.GaugeFloat64:
+			c.collectGaugeFloat64(ch, metricName, metric.Snapshot())
+		case *metrics.GaugeInfo:
+			c.collectGaugeInfo(ch, metricName, metric.Snapshot())
+		case metrics.Histogram:
+			c.collectHistogram(ch, metricName, metric.Snapshot())
+		case *metrics.Meter:
+			c.collectMeter(ch, metricName, metric.Snapshot())
+		case *metrics.Timer:
+			c.collectTimer(ch, metricName, metric.Snapshot())
+		case *metrics.ResettingTimer:
+			c.collectResettingTimer(ch, metricName, metric.Snapshot())
+		default:
+			log.Debug("Unsupported prometheus metric type", "type", fmt.Sprintf("%T", i))
+		}
+	})
+}
+
+// clearMetrics clears all metric maps to avoid stale values
+func (c *Collector) clearMetrics() {
+	c.gauges = make(map[string]prom.Gauge)
+	c.gaugeVecs = make(map[string]*prom.GaugeVec)
+	c.counters = make(map[string]prom.Counter)
+	c.histograms = make(map[string]prom.Histogram)
+	c.histogramVecs = make(map[string]*prom.HistogramVec)
+	c.summaries = make(map[string]prom.Summary)
+	c.summaryVecs = make(map[string]*prom.SummaryVec)
+}
+
+func (c *Collector) collectCounter(ch chan<- prom.Metric, name string, metric metrics.CounterSnapshot) {
+	counter := prom.NewCounter(prom.CounterOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name,
+		Help:      fmt.Sprintf("Ethereum metric %s", name),
+	})
+	counter.Add(float64(metric.Count()))
+	ch <- counter
+}
+
+func (c *Collector) collectCounterFloat64(ch chan<- prom.Metric, name string, metric metrics.CounterFloat64Snapshot) {
+	counter := prom.NewCounter(prom.CounterOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name,
+		Help:      fmt.Sprintf("Ethereum metric %s", name),
+	})
+	counter.Add(metric.Count())
+	ch <- counter
+}
+
+func (c *Collector) collectGauge(ch chan<- prom.Metric, name string, metric metrics.GaugeSnapshot) {
+	gauge := prom.NewGauge(prom.GaugeOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name,
+		Help:      fmt.Sprintf("Ethereum metric %s", name),
+	})
+	gauge.Set(float64(metric.Value()))
+	ch <- gauge
+}
+
+func (c *Collector) collectGaugeFloat64(ch chan<- prom.Metric, name string, metric metrics.GaugeFloat64Snapshot) {
+	gauge := prom.NewGauge(prom.GaugeOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name,
+		Help:      fmt.Sprintf("Ethereum metric %s", name),
+	})
+	gauge.Set(metric.Value())
+	ch <- gauge
+}
+
+func (c *Collector) collectGaugeInfo(ch chan<- prom.Metric, name string, metric metrics.GaugeInfoSnapshot) {
+	value := metric.Value()
+	labelNames := make([]string, 0, len(value))
+	for k := range value {
+		labelNames = append(labelNames, k)
 	}
-	return nil
+
+	gaugeVec := prom.NewGaugeVec(
+		prom.GaugeOpts{
+			Namespace: c.namespace,
+			Subsystem: c.subsystem,
+			Name:      name,
+			Help:      fmt.Sprintf("Ethereum metric %s", name),
+		},
+		labelNames,
+	)
+
+	labelValues := make([]string, len(labelNames))
+	for i, label := range labelNames {
+		labelValues[i] = fmt.Sprintf("%v", value[label])
+	}
+
+	gaugeVec.WithLabelValues(labelValues...).Set(1)
+	gaugeVec.Collect(ch)
 }
 
-func (c *collector) addCounter(name string, m metrics.CounterSnapshot) {
-	c.writeGaugeCounter(name, m.Count())
-}
-
-func (c *collector) addCounterFloat64(name string, m metrics.CounterFloat64Snapshot) {
-	c.writeGaugeCounter(name, m.Count())
-}
-
-func (c *collector) addGauge(name string, m metrics.GaugeSnapshot) {
-	c.writeGaugeCounter(name, m.Value())
-}
-
-func (c *collector) addGaugeFloat64(name string, m metrics.GaugeFloat64Snapshot) {
-	c.writeGaugeCounter(name, m.Value())
-}
-
-func (c *collector) addGaugeInfo(name string, m metrics.GaugeInfoSnapshot) {
-	c.writeGaugeInfo(name, m.Value())
-}
-
-func (c *collector) addHistogram(name string, m metrics.HistogramSnapshot) {
-	// Define bucket upper bounds - using standard Prometheus exponential buckets
+func (c *Collector) collectHistogram(ch chan<- prom.Metric, name string, metric metrics.HistogramSnapshot) {
+	// Define standard buckets
 	buckets := []float64{1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000}
-	
-	// Write histogram metric type and counters
-	c.writeHistogramCounter(name, m.Count(), m.Sum())
-	c.buff.WriteString(fmt.Sprintf(typeHistogramTpl, mutateKey(name)))
-	
-	// Calculate cumulative counts for each bucket
-	if m.Count() > 0 {
-		for _, upperBound := range buckets {
-			// For each bucket upper bound, we need to determine what fraction of the data is <= this value
-			// The percentile functions return the data value at a given percentile
-			// We need to do the reverse: find what percentile corresponds to a given data value
-			
-			// Binary search to find the percentile for this upper bound
-			// The percentile will tell us what fraction of values are below upperBound
-			left, right := 0.0, 1.0
-			var bucketCount int64
-			
-			// If smallest value is already > upperBound, bucket is empty
-			if float64(m.Min()) > upperBound {
-				bucketCount = 0
-			} else if float64(m.Max()) <= upperBound {
-				// If largest value is <= upperBound, all values are in this bucket
-				bucketCount = m.Count()
-			} else {
-				// Binary search for approximate percentile
-				for i := 0; i < 10 && right-left > 0.001; i++ {
-					mid := left + (right-left)/2
-					value := m.Percentile(mid * 100) // Convert to percentile range [0-100]
-					
-					if value <= upperBound {
-						left = mid
-					} else {
-						right = mid
-					}
-				}
-				
-				// Calculate count based on the percentile we found
-				// left now contains the approximate percentile for values <= upperBound
-				bucketCount = int64(float64(m.Count()) * left)
-			}
-			
-			c.writeHistogramBucket(name, strconv.FormatFloat(upperBound, 'f', -1, 64), bucketCount)
-		}
-	} else {
-		// If count is 0, all buckets have 0 samples
-		for _, upperBound := range buckets {
-			c.writeHistogramBucket(name, strconv.FormatFloat(upperBound, 'f', -1, 64), 0)
+
+	histogram := prom.NewHistogram(prom.HistogramOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name,
+		Help:      fmt.Sprintf("Ethereum metric %s", name),
+		Buckets:   buckets,
+	})
+
+	if metric.Count() > 0 {
+		// Since we can't access raw samples, we approximate the histogram from percentiles
+		// For each bucket, find how many values are less than or equal to the bucket's upper bound
+		for p := 0.0; p <= 100.0; p += 1.0 {
+			value := metric.Percentile(p)
+			histogram.Observe(value)
 		}
 	}
-	
-	// Add the +Inf bucket which includes all values
-	c.writeHistogramBucket(name, "+Inf", m.Count())
-	
-	c.buff.WriteRune('\n')
+
+	ch <- histogram
 }
 
-func (c *collector) addMeter(name string, m *metrics.MeterSnapshot) {
-	c.writeGaugeCounter(name, m.Count())
+func (c *Collector) collectMeter(ch chan<- prom.Metric, name string, metric *metrics.MeterSnapshot) {
+	// Count
+	gauge := prom.NewGauge(prom.GaugeOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name + "_count",
+		Help:      fmt.Sprintf("Ethereum metric %s count", name),
+	})
+	gauge.Set(float64(metric.Count()))
+	ch <- gauge
+
+	// Rate1
+	gauge1m := prom.NewGauge(prom.GaugeOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name + "_rate1m",
+		Help:      fmt.Sprintf("Ethereum metric %s 1 minute rate", name),
+	})
+	gauge1m.Set(metric.Rate1())
+	ch <- gauge1m
+
+	// Rate5
+	gauge5m := prom.NewGauge(prom.GaugeOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name + "_rate5m",
+		Help:      fmt.Sprintf("Ethereum metric %s 5 minute rate", name),
+	})
+	gauge5m.Set(metric.Rate5())
+	ch <- gauge5m
+
+	// Rate15
+	gauge15m := prom.NewGauge(prom.GaugeOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name + "_rate15m",
+		Help:      fmt.Sprintf("Ethereum metric %s 15 minute rate", name),
+	})
+	gauge15m.Set(metric.Rate15())
+	ch <- gauge15m
 }
 
-func (c *collector) addTimer(name string, m *metrics.TimerSnapshot) {
+func (c *Collector) collectTimer(ch chan<- prom.Metric, name string, metric *metrics.TimerSnapshot) {
+	// Use summary for timer percentiles
+	objectives := map[float64]float64{
+		0.5:    0.05,
+		0.75:   0.05,
+		0.95:   0.01,
+		0.99:   0.001,
+		0.999:  0.0001,
+		0.9999: 0.00001,
+	}
+
+	summary := prom.NewSummary(prom.SummaryOpts{
+		Namespace:  c.namespace,
+		Subsystem:  c.subsystem,
+		Name:       name,
+		Help:       fmt.Sprintf("Ethereum metric %s", name),
+		Objectives: objectives,
+	})
+
+	// Add values to summary
 	pv := []float64{0.5, 0.75, 0.95, 0.99, 0.999, 0.9999}
-	ps := m.Percentiles(pv)
-	c.writeSummaryCounter(name, m.Count())
-	c.buff.WriteString(fmt.Sprintf(typeSummaryTpl, mutateKey(name)))
-	for i := range pv {
-		c.writeSummaryPercentile(name, strconv.FormatFloat(pv[i], 'f', -1, 64), ps[i])
+	ps := metric.Percentiles(pv)
+
+	for _, p := range ps {
+		summary.Observe(p)
 	}
-	c.buff.WriteRune('\n')
+
+	ch <- summary
+
+	// Count
+	counter := prom.NewCounter(prom.CounterOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name + "_count",
+		Help:      fmt.Sprintf("Ethereum metric %s count", name),
+	})
+	counter.Add(float64(metric.Count()))
+	ch <- counter
 }
 
-func (c *collector) addResettingTimer(name string, m *metrics.ResettingTimerSnapshot) {
-	if m.Count() <= 0 {
+func (c *Collector) collectResettingTimer(ch chan<- prom.Metric, name string, metric *metrics.ResettingTimerSnapshot) {
+	if metric.Count() <= 0 {
 		return
 	}
+
+	// Use summary for timer percentiles
+	objectives := map[float64]float64{
+		0.5:    0.05,
+		0.75:   0.05,
+		0.95:   0.01,
+		0.99:   0.001,
+		0.999:  0.0001,
+		0.9999: 0.00001,
+	}
+
+	summary := prom.NewSummary(prom.SummaryOpts{
+		Namespace:  c.namespace,
+		Subsystem:  c.subsystem,
+		Name:       name,
+		Help:       fmt.Sprintf("Ethereum metric %s", name),
+		Objectives: objectives,
+	})
+
+	// Add values to summary
 	pv := []float64{0.5, 0.75, 0.95, 0.99, 0.999, 0.9999}
-	ps := m.Percentiles(pv)
-	c.writeSummaryCounter(name, m.Count())
-	c.buff.WriteString(fmt.Sprintf(typeSummaryTpl, mutateKey(name)))
-	for i := range pv {
-		c.writeSummaryPercentile(name, strconv.FormatFloat(pv[i], 'f', -1, 64), ps[i])
+	ps := metric.Percentiles(pv)
+
+	for _, p := range ps {
+		summary.Observe(p)
 	}
-	c.buff.WriteRune('\n')
+
+	ch <- summary
+
+	// Count
+	counter := prom.NewCounter(prom.CounterOpts{
+		Namespace: c.namespace,
+		Subsystem: c.subsystem,
+		Name:      name + "_count",
+		Help:      fmt.Sprintf("Ethereum metric %s count", name),
+	})
+	counter.Add(float64(metric.Count()))
+	ch <- counter
 }
 
-func (c *collector) writeGaugeInfo(name string, value metrics.GaugeInfoValue) {
-	name = mutateKey(name)
-	c.buff.WriteString(fmt.Sprintf(typeGaugeTpl, name))
-	c.buff.WriteString(name)
-	c.buff.WriteString(" ")
-	var kvs []string
-	for k, v := range value {
-		kvs = append(kvs, fmt.Sprintf("%v=%q", k, v))
-	}
-	sort.Strings(kvs)
-	c.buff.WriteString(fmt.Sprintf("{%v} 1\n\n", strings.Join(kvs, ", ")))
-}
-
-func (c *collector) writeGaugeCounter(name string, value interface{}) {
-	name = mutateKey(name)
-	c.buff.WriteString(fmt.Sprintf(typeGaugeTpl, name))
-	c.buff.WriteString(fmt.Sprintf(keyValueTpl, name, value))
-}
-
-func (c *collector) writeSummaryCounter(name string, value interface{}) {
-	name = mutateKey(name + "_count")
-	c.buff.WriteString(fmt.Sprintf(typeCounterTpl, name))
-	c.buff.WriteString(fmt.Sprintf(keyValueTpl, name, value))
-}
-
-func (c *collector) writeSummaryPercentile(name, p string, value interface{}) {
-	name = mutateKey(name)
-	c.buff.WriteString(fmt.Sprintf(keyQuantileTagValueTpl, name, p, value))
-}
-
-func (c *collector) writeHistogramCounter(name string, count, sum interface{}) {
-	// Write histogram count
-	countName := mutateKey(name + "_count")
-	c.buff.WriteString(fmt.Sprintf(typeCounterTpl, countName))
-	c.buff.WriteString(fmt.Sprintf(keyValueTpl, countName, count))
-	
-	// Write histogram sum
-	sumName := mutateKey(name + "_sum")
-	c.buff.WriteString(fmt.Sprintf(typeCounterTpl, sumName))
-	c.buff.WriteString(fmt.Sprintf(keyValueTpl, sumName, sum))
-}
-
-func (c *collector) writeHistogramBucket(name, le string, value interface{}) {
-	name = mutateKey(name + "_bucket")
-	c.buff.WriteString(fmt.Sprintf(keyBucketTagValueTpl, name, le, value))
-}
-
-func mutateKey(key string) string {
-	return strings.ReplaceAll(key, "/", "_")
+// normalizeMetricName converts metric name to a format suitable for Prometheus
+func (c *Collector) normalizeMetricName(name string) string {
+	// Replace slashes with underscores
+	return strings.ReplaceAll(name, "/", "_")
 }
